@@ -38,6 +38,7 @@ jobs:
       - name: Instalar MinGW-w64 (g++) e Inno Setup
         run: |
           choco install mingw innosetup -y --no-progress
+          echo "C:\ProgramData\mingw64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           echo "C:\Program Files (x86)\Inno Setup 6" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Compilar extensión COM de miniaturas (vaiz_thumbnail.dll)
@@ -69,11 +70,14 @@ jobs:
       - name: Descargar dependencias Go
         run: go mod tidy
 
+      - name: Instalar dependencias del sistema (ALSA)
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+
       - name: Compilar vaiz-encode y vaiz-player (linux/amd64)
         env:
           GOOS: linux
           GOARCH: amd64
-          CGO_ENABLED: "0"
+          CGO_ENABLED: "1"
         run: |
           mkdir -p bin
           go build -trimpath -ldflags="-s -w" -o bin/vaiz-encode ./cmd/vaiz-encode
