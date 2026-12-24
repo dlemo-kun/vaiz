@@ -34,6 +34,7 @@ jobs:
           mkdir bin -Force
           go build -trimpath -ldflags="-s -w" -o bin\vaiz-encode.exe .\cmd\vaiz-encode
           go build -trimpath -ldflags="-s -w" -o bin\vaiz-player.exe .\cmd\vaiz-player
+          go build -trimpath -ldflags="-s -w" -o bin\vaiz-stream.exe .\cmd\vaiz-stream
 
       - name: Instalar MinGW-w64 (g++) e Inno Setup
         run: |

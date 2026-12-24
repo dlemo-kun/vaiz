@@ -18,6 +18,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 [Files]
 Source: "..\bin\vaiz-encode.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\bin\vaiz-player.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\bin\vaiz-stream.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; regserver registra automáticamente la DLL COM (DllRegisterServer) sin preguntar
 Source: "..\bin\vaiz_thumbnail.dll"; DestDir: "{app}"; Flags: ignoreversion regserver restartreplace uninsrestartdelete
 

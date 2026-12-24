@@ -91,11 +91,10 @@ func main() {
 		// Imagen inicial negra mientras llega el primer fotograma
 		frameCache = image.NewRGBA(image.Rect(0, 0, 640, 480))
 
-		var audioWriter *io.PipeWriter
+		var audioCh chan []byte
 		if hdr.AudioSampleRate > 0 && hdr.AudioChannels > 0 {
-			var pr *io.PipeReader
-			pr, audioWriter = io.Pipe()
-			startAudioStream(int(hdr.AudioSampleRate), int(hdr.AudioChannels), pr)
+			audioCh = make(chan []byte, 32)
+			startAudioStream(int(hdr.AudioSampleRate), int(hdr.AudioChannels), &chanReader{ch: audioCh})
 		}
 
 		fmt.Printf("Sintonizando canal en vivo %s — %s (vídeo %d Hz, audio %d Hz)...\n",
@@ -103,13 +102,13 @@ func main() {
 
 		go func() {
 			defer resp.Body.Close()
+			if audioCh != nil {
+				defer close(audioCh)
+			}
 			for {
 				fIdx, vSamples, aSamples, err := vaiz.ReadStreamFrame(resp.Body)
 				if err != nil {
 					log.Printf("Canal desconectado: %v", err)
-					if audioWriter != nil {
-						_ = audioWriter.Close()
-					}
 					return
 				}
 				if len(vSamples) > 0 {
@@ -118,14 +117,15 @@ func main() {
 					frameCache = img
 					frameMu.Unlock()
 				}
-				if audioWriter != nil && len(aSamples) > 0 {
+				if audioCh != nil && len(aSamples) > 0 {
 					raw := make([]byte, len(aSamples)*2)
 					for i, s := range aSamples {
 						binary.LittleEndian.PutUint16(raw[i*2:i*2+2], uint16(s))
 					}
-					if _, err := audioWriter.Write(raw); err != nil {
-						_ = audioWriter.Close()
-						audioWriter = nil
+					select {
+					case audioCh <- raw:
+					default:
+						// Descartar audio si el buffer está lleno para no congelar el vídeo
 					}
 				}
 			}
@@ -192,6 +192,7 @@ func main() {
 	)
 
 	var canvas *ggcanvas.Canvas
+	var canvasW, canvasH int
 	start := time.Now()
 	lastFrameIdx := 0
 
@@ -202,13 +203,14 @@ func main() {
 		}
 		dc.ClearColor(gmath.Hex(0x090b0f))
 
-		if canvas == nil {
+		if canvas == nil || canvasW != w || canvasH != h {
 			var err error
 			canvas, err = ggcanvas.New(app.GPUContextProvider(), w, h)
 			if err != nil {
 				log.Printf("Error inicializando ggcanvas: %v", err)
 				return
 			}
+			canvasW, canvasH = w, h
 		}
 
 		var currentFrame *image.RGBA
@@ -298,6 +300,24 @@ func startAudioLoop(audio vaiz.WAVData) {
 			_ = p.Close()
 		}
 	}()
+}
+
+type chanReader struct {
+	ch  <-chan []byte
+	buf []byte
+}
+
+func (c *chanReader) Read(p []byte) (int, error) {
+	for len(c.buf) == 0 {
+		chunk, ok := <-c.ch
+		if !ok {
+			return 0, io.EOF
+		}
+		c.buf = chunk
+	}
+	n := copy(p, c.buf)
+	c.buf = c.buf[n:]
+	return n, nil
 }
 
 func startAudioStream(sampleRate, channels int, r io.Reader) {
