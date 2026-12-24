@@ -55,6 +55,7 @@ jobs:
           path: bin\VAIZ_Setup.exe
 
   build-debian:
+    if: false
     name: Linux Debian x64 (.deb)
     runs-on: ubuntu-latest
     steps:
@@ -146,7 +147,7 @@ jobs:
 
   release:
     name: Publicar GitHub Release
-    needs: [build-windows, build-debian]
+    needs: [build-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Descargar instaladores compilados
@@ -161,4 +162,3 @@ jobs:
           generate_release_notes: true
           files: |
             release_assets/VAIZ_Setup.exe
-            release_assets/vaiz_*_amd64.deb
