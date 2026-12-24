@@ -14,6 +14,7 @@
 #include <objbase.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <initguid.h>
 #include <thumbcache.h>
 #include <propsys.h>
 #include <gdiplus.h>
