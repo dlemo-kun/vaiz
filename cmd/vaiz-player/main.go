@@ -188,7 +188,8 @@ func main() {
 	app := gogpu.NewApp(
 		gogpu.DefaultConfig().
 			WithTitle(fmt.Sprintf("VAIZ TV — Monitor CRT %s", stdLabel)).
-			WithSize(960, 720),
+			WithSize(960, 720).
+			WithContinuousRender(true),
 	)
 
 	var canvas *ggcanvas.Canvas
