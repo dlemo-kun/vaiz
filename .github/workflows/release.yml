@@ -1,0 +1,160 @@
+name: Release Windows & Debian x64
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows 10/11 x64 (Setup)
+    runs-on: windows-latest
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Configurar Go 1.27+
+        uses: actions/setup-go@v5
+        with:
+          go-version: ">=1.27.0"
+          cache: true
+
+      - name: Descargar dependencias Go
+        run: go mod tidy
+
+      - name: Compilar vaiz-encode.exe y vaiz-player.exe (amd64)
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: |
+          mkdir bin -Force
+          go build -trimpath -ldflags="-s -w" -o bin\vaiz-encode.exe .\cmd\vaiz-encode
+          go build -trimpath -ldflags="-s -w" -o bin\vaiz-player.exe .\cmd\vaiz-player
+
+      - name: Instalar MinGW-w64 (g++) e Inno Setup
+        run: |
+          choco install mingw innosetup -y --no-progress
+          echo "C:\Program Files (x86)\Inno Setup 6" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Compilar extensión COM de miniaturas (vaiz_thumbnail.dll)
+        working-directory: windows_shell
+        run: .\build.bat
+
+      - name: Generar instalador VAIZ_Setup.exe con Inno Setup
+        run: ISCC.exe installer\vaiz_setup.iss
+
+      - name: Subir artefacto de Windows
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-setup
+          path: bin\VAIZ_Setup.exe
+
+  build-debian:
+    name: Linux Debian x64 (.deb)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Configurar Go 1.27+
+        uses: actions/setup-go@v5
+        with:
+          go-version: ">=1.27.0"
+          cache: true
+
+      - name: Descargar dependencias Go
+        run: go mod tidy
+
+      - name: Compilar vaiz-encode y vaiz-player (linux/amd64)
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p bin
+          go build -trimpath -ldflags="-s -w" -o bin/vaiz-encode ./cmd/vaiz-encode
+          go build -trimpath -ldflags="-s -w" -o bin/vaiz-player ./cmd/vaiz-player
+
+      - name: Empaquetar instalador Debian (.deb)
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          PKG_DIR="vaiz_${VERSION}_amd64"
+          mkdir -p "${PKG_DIR}/DEBIAN"
+          mkdir -p "${PKG_DIR}/usr/local/bin"
+          mkdir -p "${PKG_DIR}/usr/share/applications"
+          mkdir -p "${PKG_DIR}/usr/share/mime/packages"
+
+          cp bin/vaiz-encode "${PKG_DIR}/usr/local/bin/"
+          cp bin/vaiz-player "${PKG_DIR}/usr/local/bin/"
+          chmod 755 "${PKG_DIR}/usr/local/bin/vaiz-encode" "${PKG_DIR}/usr/local/bin/vaiz-player"
+
+          cat > "${PKG_DIR}/DEBIAN/control" <<EOF
+          Package: vaiz
+          Version: ${VERSION}
+          Section: video
+          Priority: optional
+          Architecture: amd64
+          Maintainer: VAIZ Project
+          Description: Codificador y reproductor CRT de video compuesto analógico (.vaiz)
+           Incluye vaiz-encode (NTSC-M y PAL-B/G) y vaiz-player (monitor CRT con gogpu).
+          EOF
+
+          cat > "${PKG_DIR}/usr/share/mime/packages/vaiz.xml" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+            <mime-type type="application/x-vaiz">
+              <comment>Video analógico VAIZ</comment>
+              <glob pattern="*.vaiz"/>
+            </mime-type>
+          </mime-info>
+          EOF
+
+          cat > "${PKG_DIR}/usr/share/applications/vaiz-player.desktop" <<'EOF'
+          [Desktop Entry]
+          Name=VAIZ TV Player
+          Comment=Reproductor CRT de vídeo compuesto analógico (.vaiz)
+          Exec=/usr/local/bin/vaiz-player -in %f
+          Type=Application
+          Categories=AudioVideo;Video;Player;
+          MimeType=application/x-vaiz;
+          Terminal=false
+          EOF
+
+          cat > "${PKG_DIR}/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          set -e
+          command -v update-mime-database >/dev/null 2>&1 && update-mime-database /usr/share/mime || true
+          command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications || true
+          EOF
+          chmod 755 "${PKG_DIR}/DEBIAN/postinst"
+
+          dpkg-deb --build "${PKG_DIR}" "bin/vaiz_${VERSION}_amd64.deb"
+
+      - name: Subir artefacto de Debian
+        uses: actions/upload-artifact@v4
+        with:
+          name: debian-package
+          path: bin/vaiz_*_amd64.deb
+
+  release:
+    name: Publicar GitHub Release
+    needs: [build-windows, build-debian]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar instaladores compilados
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Crear Release en GitHub
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release_assets/VAIZ_Setup.exe
+            release_assets/vaiz_*_amd64.deb
