@@ -237,7 +237,7 @@ func startLiveVideoBroadcast(inPath string, isPAL bool) *broadcaster {
 
 	const audioSR = uint32(48000)
 	const audioCh = uint16(2)
-	audioPerFrame := int(float64(audioSR)/fps) * int(audioCh)
+	audioSamplesPerFrameF := float64(audioSR) / fps
 
 	b := newBroadcaster(vaiz.StreamHeader{
 		IsPAL:           isPAL,
@@ -249,11 +249,11 @@ func startLiveVideoBroadcast(inPath string, isPAL bool) *broadcaster {
 
 	fmt.Printf("Modo conversión en vivo (sin archivos en disco): %s -> %s @ %.2f fps\n", inPath, stdLabel, fps)
 
-	// Pipeline de vídeo en tiempo real con ffmpeg (-re) directo a memoria
+	// Pipeline de vídeo en tiempo real con ffmpeg (-re como reloj maestro) directo a memoria
 	vCmd := exec.Command("ffmpeg",
 		"-re", "-stream_loop", "-1",
 		"-i", inPath,
-		"-vf", fmt.Sprintf("scale=%d:%d,fps=%s", activeW, activeH, ffmpegFPS),
+		"-vf", fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black,fps=%s", activeW, activeH, activeW, activeH, ffmpegFPS),
 		"-f", "rawvideo", "-pix_fmt", "rgba",
 		"-loglevel", "error", "pipe:1",
 	)
@@ -265,9 +265,9 @@ func startLiveVideoBroadcast(inPath string, isPAL bool) *broadcaster {
 		log.Fatalf("Error iniciando ffmpeg (vídeo): %v", err)
 	}
 
-	// Pipeline de audio en tiempo real con ffmpeg (-re) directo a memoria
+	// Pipeline de audio sin -re: avanza exactamente al ritmo que consume el vídeo
 	aCmd := exec.Command("ffmpeg",
-		"-re", "-stream_loop", "-1",
+		"-stream_loop", "-1",
 		"-i", inPath,
 		"-vn", "-ar", fmt.Sprintf("%d", audioSR), "-ac", "2",
 		"-f", "s16le", "-loglevel", "error", "pipe:1",
@@ -281,7 +281,9 @@ func startLiveVideoBroadcast(inPath string, isPAL bool) *broadcaster {
 
 	go func() {
 		rgbaBytes := make([]byte, activeW*activeH*4)
-		audioBytes := make([]byte, audioPerFrame*2)
+		maxAudioBytes := (int(audioSamplesPerFrameF) + 2) * int(audioCh) * 2
+		audioBytes := make([]byte, maxAudioBytes)
+		audioAccum := 0.0
 		frameIdx := uint32(0)
 
 		for {
@@ -297,10 +299,15 @@ func startLiveVideoBroadcast(inPath string, isPAL bool) *broadcaster {
 			}
 			cvbs := encodeFn(img, int(frameIdx))
 
-			aSamples := make([]int16, audioPerFrame)
+			audioAccum += audioSamplesPerFrameF
+			stereoPairs := int(audioAccum)
+			audioAccum -= float64(stereoPairs)
+			nSamples := stereoPairs * int(audioCh)
+
+			aSamples := make([]int16, nSamples)
 			if aOut != nil {
-				if _, err := io.ReadFull(aOut, audioBytes); err == nil {
-					for i := 0; i < audioPerFrame; i++ {
+				if _, err := io.ReadFull(aOut, audioBytes[:nSamples*2]); err == nil {
+					for i := 0; i < nSamples; i++ {
 						aSamples[i] = int16(binary.LittleEndian.Uint16(audioBytes[i*2 : i*2+2]))
 					}
 				}

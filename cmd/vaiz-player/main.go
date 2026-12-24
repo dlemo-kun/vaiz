@@ -20,6 +20,7 @@ import (
 	"github.com/gogpu/gg/integration/ggcanvas"
 	"github.com/gogpu/gogpu"
 	"github.com/gogpu/gogpu/gmath"
+	// "github.com/gogpu/gogpu/input"
 
 	"vaiz/pkg/ntsc"
 	"vaiz/pkg/pal"
@@ -62,6 +63,7 @@ func main() {
 		frameCache   *image.RGBA
 		frameMu      sync.RWMutex
 		isStream     = *streamURL != ""
+		app          *gogpu.App
 	)
 
 	if isStream {
@@ -116,6 +118,9 @@ func main() {
 					frameMu.Lock()
 					frameCache = img
 					frameMu.Unlock()
+					if app != nil {
+						app.RequestRedraw()
+					}
 				}
 				if audioCh != nil && len(aSamples) > 0 {
 					raw := make([]byte, len(aSamples)*2)
@@ -185,7 +190,7 @@ func main() {
 	}
 
 	// Crear ventana GPU con gogpu + lienzo 2D ggcanvas (CGO_ENABLED=0, Pure Go)
-	app := gogpu.NewApp(
+	app = gogpu.NewApp(
 		gogpu.DefaultConfig().
 			WithTitle(fmt.Sprintf("VAIZ TV — Monitor CRT %s", stdLabel)).
 			WithSize(960, 720).
@@ -198,17 +203,26 @@ func main() {
 	lastFrameIdx := 0
 
 	app.OnDraw(func(dc *gogpu.Context) {
+		// if app.Input().Keyboard().JustPressed(input.KeyF11) {
+		// 	app.ToggleFullscreen()
+		// }
 		w, h := dc.Width(), dc.Height()
 		if w <= 0 || h <= 0 {
 			return
 		}
 		dc.ClearColor(gmath.Hex(0x090b0f))
 
-		if canvas == nil || canvasW != w || canvasH != h {
+		if canvas == nil {
 			var err error
 			canvas, err = ggcanvas.New(app.GPUContextProvider(), w, h)
 			if err != nil {
 				log.Printf("Error inicializando ggcanvas: %v", err)
+				return
+			}
+			canvasW, canvasH = w, h
+		} else if canvasW != w || canvasH != h {
+			if err := canvas.Resize(w, h); err != nil {
+				log.Printf("Error redimensionando ggcanvas: %v", err)
 				return
 			}
 			canvasW, canvasH = w, h
@@ -262,6 +276,7 @@ func main() {
 		cc.DrawRoundedRectangle(ox-2, oy-2, targetW+4, targetH+4, 16)
 		cc.Stroke()
 
+		canvas.MarkDirty()
 		_ = canvas.RenderTo(dc.AsTextureDrawer())
 	})
 

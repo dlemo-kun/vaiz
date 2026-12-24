@@ -16,6 +16,7 @@ ChangesEnvironment=yes
 ArchitecturesInstallIn64BitMode=x64compatible
 
 [Files]
+Source: "..\bin\vaiz.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\bin\vaiz-encode.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\bin\vaiz-player.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\bin\vaiz-stream.exe"; DestDir: "{app}"; Flags: ignoreversion
