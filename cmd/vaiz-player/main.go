@@ -167,7 +167,7 @@ func main() {
 		cc.Push()
 		cc.Translate(ox, oy)
 		cc.Scale(targetW/srcW, targetH/srcH)
-		cc.DrawImage(frameCache, 0, 0)
+		cc.DrawImage(gg.ImageBufFromImage(frameCache), 0, 0)
 		cc.Pop()
 
 		// Borde sutil tipo bisel CRT
