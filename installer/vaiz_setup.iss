@@ -12,6 +12,7 @@ Compression=lzma
 SolidCompression=yes
 PrivilegesRequired=admin
 ChangesAssociations=yes
+ChangesEnvironment=yes
 ArchitecturesInstallIn64BitMode=x64compatible
 
 [Files]
@@ -30,11 +31,28 @@ Root: HKCR; Subkey: "VAIZ.VideoFile\shell\open\command"; ValueType: string; Valu
 ; Registrar directamente el proveedor de miniaturas (IThumbnailProvider) para .vaiz
 Root: HKCR; Subkey: ".vaiz\ShellEx\{{E357FCCD-A995-4576-B01F-234630154E96}}"; ValueType: string; ValueName: ""; ValueData: "{{8F3E1B2A-7C4D-4E91-9A55-2B6D4E8C1A01}}"; Flags: uninsdeletekey
 
+; Agregar carpeta de instalación al PATH del sistema
+Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Check: NeedsAddPath(ExpandConstant('{app}'))
+
 [Icons]
 Name: "{group}\VAIZ TV Player"; Filename: "{app}\vaiz-player.exe"
 Name: "{group}\Desinstalar VAIZ"; Filename: "{uninstallexe}"
 
 [Code]
+function NeedsAddPath(Param: string): boolean;
+var
+  OrigPath: string;
+begin
+  if not RegQueryStringValue(HKEY_LOCAL_MACHINE,
+    'SYSTEM\CurrentControlSet\Control\Session Manager\Environment',
+    'Path', OrigPath)
+  then begin
+    Result := True;
+    exit;
+  end;
+  Result := Pos(';' + Uppercase(Param) + ';', ';' + Uppercase(OrigPath) + ';') = 0;
+end;
+
 procedure SHChangeNotify(wEventId: Longint; uFlags: Cardinal; dwItem1, dwItem2: Longint);
 external 'SHChangeNotify@shell32.dll stdcall';
 

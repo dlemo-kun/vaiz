@@ -6,9 +6,12 @@ import (
 	"flag"
 	"fmt"
 	"image"
+	"io"
 	"log"
 	"math"
+	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ebitengine/oto/v3"
@@ -25,6 +28,7 @@ import (
 
 func main() {
 	inPath := flag.String("in", "", "Ruta al archivo .vaiz a reproducir")
+	streamURL := flag.String("stream", "", "URL del canal VAIZ en vivo (ej. http://localhost:8090/stream)")
 	realMode := flag.Bool("real", false, "Usar receptor real H/V-Sync + auto-calibración IRE + PLL (para grabaciones reales de cable amarillo)")
 	crtScan := flag.Bool("scanlines", true, "Simular líneas de barrido CRT")
 	crtMask := flag.Bool("grille", true, "Simular máscara de fósforos RGB (aperture grille)")
@@ -32,38 +36,8 @@ func main() {
 	colorGain := flag.Float64("color", 1.0, "Ganancia / saturación de color")
 	flag.Parse()
 
-	if *inPath == "" {
-		log.Fatal("Uso: vaiz-player -in <archivo.vaiz> [-real=true] [-scanlines=true] [-grille=true] [-tint=0] [-color=1.0]")
-	}
-
-	pkg, err := vaiz.ReadFile(*inPath)
-	if err != nil {
-		log.Fatalf("Error abriendo %s: %v", *inPath, err)
-	}
-
-	// Autodetectar estándar de vídeo (NTSC-M vs PAL-B/G) desde manifest.json o frecuencia
-	isPAL := strings.Contains(strings.ToUpper(pkg.Manifest.VideoStandard), "PAL") ||
-		pkg.Video.SampleRate == pal.SampleRateHz
-
-	var (
-		frameSamples int
-		fps          float64
-		stdLabel     string
-		decodeFn     func(cvbs []int16, frameIndex int, crt ntsc.CRTOptions) *image.RGBA
-		decodeRealFn func(cvbs []int16, sampleRate uint32, crt ntsc.CRTOptions) []*image.RGBA
-	)
-	if isPAL {
-		frameSamples = pal.LinesPerFrame * pal.SamplesPerLine
-		fps = pal.FPS
-		stdLabel = "PAL-B/G"
-		decodeFn = pal.DecodeFrame
-		decodeRealFn = pal.DecodeRealCapture
-	} else {
-		frameSamples = ntsc.LinesPerFrame * ntsc.SamplesPerLine
-		fps = ntsc.FPS
-		stdLabel = "NTSC-M"
-		decodeFn = ntsc.DecodeFrame
-		decodeRealFn = ntsc.DecodeRealCapture
+	if *inPath == "" && *streamURL == "" {
+		log.Fatal("Uso: vaiz-player -in <archivo.vaiz> | -stream <http://host:puerto/stream> [-real=true] [-scanlines=true] [-grille=true] [-tint=0] [-color=1.0]")
 	}
 
 	crtOpts := ntsc.CRTOptions{
@@ -75,39 +49,140 @@ func main() {
 		ColorGain:      *colorGain,
 	}
 
-	// Si la frecuencia no es exacta a 4*f_sc o el usuario activó -real, usar receptor real H/V-Sync
-	useReal := *realMode ||
-		(isPAL && pkg.Video.SampleRate != pal.SampleRateHz) ||
-		(!isPAL && pkg.Video.SampleRate != ntsc.SampleRateHz)
-
 	var (
-		realFrames  []*image.RGBA
-		totalFrames int
-		frameCache  *image.RGBA
+		frameSamples int
+		fps          float64
+		stdLabel     string
+		decodeFn     func(cvbs []int16, frameIndex int, crt ntsc.CRTOptions) *image.RGBA
+		decodeRealFn func(cvbs []int16, sampleRate uint32, crt ntsc.CRTOptions) []*image.RGBA
+		realFrames   []*image.RGBA
+		totalFrames  int
+		useReal      bool
+		pkg          vaiz.Package
+		frameCache   *image.RGBA
+		frameMu      sync.RWMutex
+		isStream     = *streamURL != ""
 	)
 
-	if useReal {
-		fmt.Printf("Modo receptor real activo: sincronizando H/V-Sync, auto-calibración IRE y PLL de colorburst (%s @ %d Hz)...\n",
-			stdLabel, pkg.Video.SampleRate)
-		realFrames = decodeRealFn(pkg.Video.Samples, pkg.Video.SampleRate, crtOpts)
-		totalFrames = len(realFrames)
-		if totalFrames == 0 {
-			log.Fatal("No se pudieron sincronizar fotogramas desde la señal real")
+	if isStream {
+		resp, err := http.Get(*streamURL)
+		if err != nil {
+			log.Fatalf("Error conectando al canal %s: %v", *streamURL, err)
 		}
-		frameCache = realFrames[0]
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			log.Fatalf("El canal %s respondió con estado %s", *streamURL, resp.Status)
+		}
+		hdr, err := vaiz.ReadStreamHeader(resp.Body)
+		if err != nil {
+			_ = resp.Body.Close()
+			log.Fatalf("Error leyendo cabecera del canal: %v", err)
+		}
+		if hdr.IsPAL {
+			fps = pal.FPS
+			stdLabel = "PAL-B/G"
+			decodeFn = pal.DecodeFrame
+		} else {
+			fps = ntsc.FPS
+			stdLabel = "NTSC-M"
+			decodeFn = ntsc.DecodeFrame
+		}
+
+		// Imagen inicial negra mientras llega el primer fotograma
+		frameCache = image.NewRGBA(image.Rect(0, 0, 640, 480))
+
+		var audioWriter *io.PipeWriter
+		if hdr.AudioSampleRate > 0 && hdr.AudioChannels > 0 {
+			var pr *io.PipeReader
+			pr, audioWriter = io.Pipe()
+			startAudioStream(int(hdr.AudioSampleRate), int(hdr.AudioChannels), pr)
+		}
+
+		fmt.Printf("Sintonizando canal en vivo %s — %s (vídeo %d Hz, audio %d Hz)...\n",
+			*streamURL, stdLabel, hdr.VideoSampleRate, hdr.AudioSampleRate)
+
+		go func() {
+			defer resp.Body.Close()
+			for {
+				fIdx, vSamples, aSamples, err := vaiz.ReadStreamFrame(resp.Body)
+				if err != nil {
+					log.Printf("Canal desconectado: %v", err)
+					if audioWriter != nil {
+						_ = audioWriter.Close()
+					}
+					return
+				}
+				if len(vSamples) > 0 {
+					img := decodeFn(vSamples, int(fIdx), crtOpts)
+					frameMu.Lock()
+					frameCache = img
+					frameMu.Unlock()
+				}
+				if audioWriter != nil && len(aSamples) > 0 {
+					raw := make([]byte, len(aSamples)*2)
+					for i, s := range aSamples {
+						binary.LittleEndian.PutUint16(raw[i*2:i*2+2], uint16(s))
+					}
+					if _, err := audioWriter.Write(raw); err != nil {
+						_ = audioWriter.Close()
+						audioWriter = nil
+					}
+				}
+			}
+		}()
 	} else {
-		totalFrames = len(pkg.Video.Samples) / frameSamples
-		if totalFrames == 0 {
-			log.Fatalf("video.wav no contiene ningún fotograma %s completo", stdLabel)
+		var err error
+		pkg, err = vaiz.ReadFile(*inPath)
+		if err != nil {
+			log.Fatalf("Error abriendo %s: %v", *inPath, err)
 		}
-		frameCache = decodeFn(pkg.Video.Samples[0:frameSamples], 0, crtOpts)
+
+		// Autodetectar estándar de vídeo (NTSC-M vs PAL-B/G) desde manifest.json o frecuencia
+		isPAL := strings.Contains(strings.ToUpper(pkg.Manifest.VideoStandard), "PAL") ||
+			pkg.Video.SampleRate == pal.SampleRateHz
+
+		if isPAL {
+			frameSamples = pal.LinesPerFrame * pal.SamplesPerLine
+			fps = pal.FPS
+			stdLabel = "PAL-B/G"
+			decodeFn = pal.DecodeFrame
+			decodeRealFn = pal.DecodeRealCapture
+		} else {
+			frameSamples = ntsc.LinesPerFrame * ntsc.SamplesPerLine
+			fps = ntsc.FPS
+			stdLabel = "NTSC-M"
+			decodeFn = ntsc.DecodeFrame
+			decodeRealFn = ntsc.DecodeRealCapture
+		}
+
+		// Si la frecuencia no es exacta a 4*f_sc o el usuario activó -real, usar receptor real H/V-Sync
+		useReal = *realMode ||
+			(isPAL && pkg.Video.SampleRate != pal.SampleRateHz) ||
+			(!isPAL && pkg.Video.SampleRate != ntsc.SampleRateHz)
+
+		if useReal {
+			fmt.Printf("Modo receptor real activo: sincronizando H/V-Sync, auto-calibración IRE y PLL de colorburst (%s @ %d Hz)...\n",
+				stdLabel, pkg.Video.SampleRate)
+			realFrames = decodeRealFn(pkg.Video.Samples, pkg.Video.SampleRate, crtOpts)
+			totalFrames = len(realFrames)
+			if totalFrames == 0 {
+				log.Fatal("No se pudieron sincronizar fotogramas desde la señal real")
+			}
+			frameCache = realFrames[0]
+		} else {
+			totalFrames = len(pkg.Video.Samples) / frameSamples
+			if totalFrames == 0 {
+				log.Fatalf("video.wav no contiene ningún fotograma %s completo", stdLabel)
+			}
+			frameCache = decodeFn(pkg.Video.Samples[0:frameSamples], 0, crtOpts)
+		}
+
+		fmt.Printf("Reproduciendo %s — %s (%d fotogramas @ %.2f fps, vídeo %d Hz, audio %d Hz estéreo)\n",
+			*inPath, stdLabel, totalFrames, fps, pkg.Video.SampleRate, pkg.Audio.SampleRate)
+
+		// Iniciar salida de audio estéreo (RCA Blanco=L, RCA Rojo=R) con oto/v3
+		startAudioLoop(pkg.Audio)
 	}
-
-	fmt.Printf("Reproduciendo %s — %s (%d fotogramas @ %.2f fps, vídeo %d Hz, audio %d Hz estéreo)\n",
-		*inPath, stdLabel, totalFrames, fps, pkg.Video.SampleRate, pkg.Audio.SampleRate)
-
-	// Iniciar salida de audio estéreo (RCA Blanco=L, RCA Rojo=R) con oto/v3
-	startAudioLoop(pkg.Audio)
 
 	// Crear ventana GPU con gogpu + lienzo 2D ggcanvas (CGO_ENABLED=0, Pure Go)
 	app := gogpu.NewApp(
@@ -136,16 +211,24 @@ func main() {
 			}
 		}
 
-		elapsed := time.Since(start).Seconds()
-		frameIdx := int(elapsed*fps) % totalFrames
-		if frameIdx != lastFrameIdx {
-			if useReal {
-				frameCache = realFrames[frameIdx]
-			} else {
-				base := frameIdx * frameSamples
-				frameCache = decodeFn(pkg.Video.Samples[base:base+frameSamples], frameIdx, crtOpts)
+		var currentFrame *image.RGBA
+		if isStream {
+			frameMu.RLock()
+			currentFrame = frameCache
+			frameMu.RUnlock()
+		} else {
+			elapsed := time.Since(start).Seconds()
+			frameIdx := int(elapsed*fps) % totalFrames
+			if frameIdx != lastFrameIdx {
+				if useReal {
+					frameCache = realFrames[frameIdx]
+				} else {
+					base := frameIdx * frameSamples
+					frameCache = decodeFn(pkg.Video.Samples[base:base+frameSamples], frameIdx, crtOpts)
+				}
+				lastFrameIdx = frameIdx
 			}
-			lastFrameIdx = frameIdx
+			currentFrame = frameCache
 		}
 
 		cc := canvas.Context()
@@ -153,8 +236,8 @@ func main() {
 		cc.Clear()
 
 		// Escalar manteniendo relación de aspecto 4:3 de televisor clásico
-		srcW := float64(frameCache.Bounds().Dx())
-		srcH := float64(frameCache.Bounds().Dy())
+		srcW := float64(currentFrame.Bounds().Dx())
+		srcH := float64(currentFrame.Bounds().Dy())
 		targetH := float64(h) * 0.92
 		targetW := targetH * (4.0 / 3.0)
 		if targetW > float64(w)*0.94 {
@@ -167,7 +250,7 @@ func main() {
 		cc.Push()
 		cc.Translate(ox, oy)
 		cc.Scale(targetW/srcW, targetH/srcH)
-		cc.DrawImage(gg.ImageBufFromImage(frameCache), 0, 0)
+		cc.DrawImage(gg.ImageBufFromImage(currentFrame), 0, 0)
 		cc.Pop()
 
 		// Borde sutil tipo bisel CRT
@@ -214,5 +297,27 @@ func startAudioLoop(audio vaiz.WAVData) {
 			}
 			_ = p.Close()
 		}
+	}()
+}
+
+func startAudioStream(sampleRate, channels int, r io.Reader) {
+	go func() {
+		op := &oto.NewContextOptions{
+			SampleRate:   sampleRate,
+			ChannelCount: channels,
+			Format:       oto.FormatSignedInt16LE,
+		}
+		ctx, readyChan, err := oto.NewContext(op)
+		if err != nil {
+			log.Printf("Audio stream no disponible: %v", err)
+			return
+		}
+		<-readyChan
+		p := ctx.NewPlayer(r)
+		p.Play()
+		for p.IsPlaying() {
+			time.Sleep(50 * time.Millisecond)
+		}
+		_ = p.Close()
 	}()
 }
